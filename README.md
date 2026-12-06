@@ -25,6 +25,9 @@ that runs in your browser.
   that can load the settings each one used.
 - **Long renders** are saved in chunks, so an interrupted render resumes where it stopped. Finished videos are
   numbered (`output\NN-dream_1080p30.mp4`) and saved next to a copy of the settings that made them.
+- **Stop keeps the work**: the render finishes its frame, and what is done so far appears in Videos as
+  `NN-dream_1080p30-unfinished.mp4` (**Hide unfinished** hides those). **Save & render** continues the render, and
+  the finished video replaces the unfinished one. Press Stop twice to stop at once.
 
 ## Requirements
 
@@ -71,6 +74,11 @@ are those of the computer that renders.
    address), then enter the key and press **Connect**. A computer that only renders elsewhere needs no
    installation: its setup page has the same box.
 3. **Use** next to *This computer* goes back to rendering locally.
+
+Finished renders, and the unfinished part of stopped ones, are copied to the computer that started them, into
+its `output\` (the job shows the copy's progress). The rendering computer keeps its copy in `output\remote\`,
+out of its own Videos. While it renders for another computer, its **Renderer** button shows the progress;
+clicking it shows the monitor with the live frame.
 
 The key is in `renderer.json` (not tracked by git); delete the file to make a new one. The connection is
 plain HTTP, so use it only on networks you trust.

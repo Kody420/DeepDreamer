@@ -12,7 +12,7 @@ renderer instead: then this server forwards the API and media to it, and needs n
 """
 import os, re, sys, json, time, glob, shutil, socket, secrets, threading, subprocess, configparser, webbrowser, http.client
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, unquote, parse_qs
+from urllib.parse import urlparse, unquote, parse_qs, quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from installer import Installer
@@ -29,7 +29,7 @@ IMAGE_EXT = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", "
              ".webp": "image/webp", ".tif": "image/tiff", ".tiff": "image/tiff", ".gif": "image/gif"}
 PY = os.path.join(ROOT, "venv", "Scripts", "python.exe")
 PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else int(os.environ.get("DREAM_EDITOR_PORT", "8765"))
-VERSION = 8                   # bump with every change to the API; index.html and remote editors check it
+VERSION = 9                   # bump with every change to the API; index.html and remote editors check it
 INSTALL = Installer(ROOT)
 TOKEN = secrets.token_hex(16)   # every API call must carry it, so other web pages can't drive the editor
 SHARE_PORT = 8780              # this computer's renderer on the network (Renderer view: Start server); not 8766: Keysight IO Libraries holds it
@@ -176,13 +176,16 @@ class Job:
         self.partial = ""
         self.frame = self.frames = 0
         self.result = None      # saved video name (render) or "preview.mp4"
+        self.unfinished = None  # the video of a stopped render's finished part
         self.stopped = False
+        self.by = None          # the other computer that started it, through the Renderer view
 
     def state(self):
         with self.lock:
             running = self.proc is not None and self.proc.poll() is None
             return dict(kind=self.kind, running=running, code=self.code, started=self.started, ended=self.ended,
                         frame=self.frame, frames=self.frames, result=self.result, stopped=self.stopped,
+                        unfinished=self.unfinished, by=self.by,
                         log=self.lines[-40:] + ([self.partial] if self.partial.strip() else []))
 
     def _line(self, text):
@@ -194,6 +197,9 @@ class Job:
         m = re.search(r"Saved (?:video|motion) as (\S+\.(?:mp4|npz))", text)
         if m:
             self.result = m.group(1).replace("\\", "/")
+        m = re.search(r"Saved the part rendered so far .* as (\S+\.mp4)", text)
+        if m:
+            self.unfinished = m.group(1).replace("\\", "/")
         if text.strip():
             self.lines.append(text.rstrip())
             self.lines = self.lines[-400:]
@@ -220,7 +226,7 @@ class Job:
             if self.kind == "attngan" and self.code == 0:
                 self.result = "attngan"
 
-    def start(self, kind, opts=None):
+    def start(self, kind, opts=None, by=None):
         if not INSTALL.ready():
             raise RuntimeError("DeepDreamer is still being installed.")
         with self.lock:
@@ -231,7 +237,8 @@ class Job:
                 shutil.rmtree(os.path.join(ROOT, "work_preview"), ignore_errors=True)
                 cmd = [PY, os.path.join(ROOT, "dream.py"), "--preview"]
             elif kind == "render":
-                cmd = [PY, os.path.join(ROOT, "dream.py")]
+                # renders for another computer go to output\remote, out of this computer's Videos; that editor copies them
+                cmd = [PY, os.path.join(ROOT, "dream.py")] + (["--out", "output/remote"] if by else [])
             elif kind == "motion":   # extract a clip's motion for the video module (video_motion.py)
                 o = opts or {}
                 clip = resolve(str(o.get("clip", "")))
@@ -253,17 +260,34 @@ class Job:
                                          stderr=subprocess.STDOUT)
             self.kind, self.started, self.ended, self.code = kind, time.time(), None, None
             self.lines, self.partial, self.frame, self.frames, self.result, self.stopped = [], "", 0, 0, None, False
+            self.unfinished, self.by = None, by
             threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
 
-    def stop(self):
+    def stop(self, now=False):
+        """A preview or render is asked to finish its frame and keep what is done (dream.py: the stop file); a render
+        saves it as an unfinished video. Anything else, a second Stop, or no answer in 10 minutes ends it at once."""
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 return False
-            self.stopped = True
-            pid = self.proc.pid
+            proc, again, self.stopped = self.proc, self.stopped, True
+            work = {"render": "work", "preview": "work_preview"}.get(self.kind)
+        if work and not now and not again:
+            try:
+                open(os.path.join(ROOT, work, "stop"), "w").close()
+                threading.Thread(target=self._kill_later, args=(proc,), daemon=True).start()
+                return True
+            except OSError:
+                pass
         # the render runs as python -> ffmpeg; take the whole tree down
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
         return True
+
+    @staticmethod
+    def _kill_later(proc):
+        try:
+            proc.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
 
 
 JOB = Job()
@@ -279,6 +303,7 @@ def list_videos():
         st = os.stat(p)
         s = read_settings(ini) if os.path.exists(ini) else {}
         vids.append(dict(name=name, num=int(m.group(1)) if m else None, size=st.st_size, mtime=st.st_mtime,
+                         unfinished=name.endswith("-unfinished.mp4"),
                          settings=s.get("render"), warp=s.get("warp"), feed=s.get("feed")))
     vids.sort(key=lambda v: (v["num"] is None, -(v["num"] or 0), -v["mtime"]))
     return vids
@@ -359,7 +384,7 @@ LIVE = {"live/preview.jpg": ("work_preview", "live.jpg"), "live/preview.json": (
 
 
 def media_path(rel):
-    """Only preview.mp4, the live frame of a running job and files directly in output\\ are served."""
+    """Only preview.mp4, the live frame of a running job and files directly in output\\ or output\\remote\\ are served."""
     rel = unquote(rel).replace("\\", "/")
     if rel == "preview.mp4":
         return os.path.join(ROOT, "preview.mp4")
@@ -367,8 +392,9 @@ def media_path(rel):
         return os.path.join(ROOT, *LIVE[rel])
     if rel.startswith("attngan/") and re.fullmatch(r"[\w.]+\.(png|json)", rel[8:]):
         return os.path.join(ATTN_OUT, rel[8:])
-    if rel.startswith("output/") and "/" not in rel[7:] and rel[7:] not in ("", ".", ".."):
-        return os.path.join(OUTPUT, rel[7:])
+    for d in ("output/", "output/remote/"):   # remote: renders for another computer, which copies them from here
+        if rel.startswith(d) and "/" not in rel[len(d):] and rel[len(d):] not in ("", ".", ".."):
+            return os.path.join(ROOT, *d.split("/"), rel[len(d):])
     return None
 
 
@@ -502,6 +528,89 @@ def probe(url, key):
     return a
 
 
+def remote_conn():
+    """A connection to the renderer picked in the Renderer view, and the headers every request to it carries."""
+    r = CONF["remote"]
+    u = urlparse(r["url"])
+    return (http.client.HTTPConnection(u.hostname, u.port, timeout=60),
+            {"X-Key": r["key"], "X-Editor": socket.gethostname()[:60]})
+
+
+def unreachable(e):
+    return (f"The renderer {CONF['remote']['name']} isn't answering ({e}). Check that DeepDreamer is open there, "
+            f"or pick another renderer in the Renderer view.")
+
+
+class Fetch:
+    """Copies what a remote renderer rendered for this computer (a finished video, or the unfinished part of a
+    stopped one) into output\\, numbered here. The renderer keeps its own copy in output\\remote\\. Until the copy
+    is done the job looks as if it were still running, so the editor shows the copy's progress."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.thread, self.key, self.done, self.size, self.error, self.failed = None, None, 0, 0, None, 0
+
+    def patch(self, job):
+        res = (job.get("result") if job.get("code") == 0 else None) or job.get("unfinished") or ""
+        if job.get("running") or job.get("by") != socket.gethostname()[:60] or not res.startswith("output/remote/"):
+            return job
+        key = CONF["remote"]["url"] + "|" + res
+        local = CONF.setdefault("fetched", {}).get(key)
+        if local:
+            return dict(job, **{"result" if job.get("result") == res else "unfinished": "output/" + local})
+        with self.lock:
+            if not (self.thread and self.thread.is_alive()):
+                if self.error and self.key == key and time.time() - self.failed < 30:
+                    return dict(job, log=job.get("log", []) + [f"Could not copy {res} to this computer: {self.error}"])
+                self.key, self.done, self.size, self.error = key, 0, 0, None
+                self.thread = threading.Thread(target=self._copy, args=(key, res), daemon=True)
+                self.thread.start()
+            return dict(job, running=True, copying=True, frame=self.done >> 20, frames=max(1, self.size >> 20))
+
+    def _copy(self, key, res):
+        try:
+            got = CONF.setdefault("fetched", {})
+            if not res.endswith("-unfinished.mp4"):   # the render went on and finished: its unfinished part goes
+                old = got.pop(key[:-4] + "-unfinished.mp4", None)
+                for p in ([os.path.join(OUTPUT, old), os.path.join(OUTPUT, old[:-4] + "_settings.ini")] if old else []):
+                    if os.path.exists(p):
+                        os.remove(p)
+            stem_r = res[:-4]
+            os.makedirs(OUTPUT, exist_ok=True)
+            tmp = os.path.join(OUTPUT, "remote_copy.tmp")
+            conn, headers = remote_conn()
+            try:
+                conn.request("GET", "/media/" + quote(res), headers=headers)
+                r = conn.getresponse()
+                if r.status != 200:
+                    raise RuntimeError(f"the renderer answered {r.status}")
+                self.size = int(r.getheader("Content-Length") or 0)
+                with open(tmp, "wb") as fh:
+                    while chunk := r.read(1 << 20):
+                        fh.write(chunk)
+                        self.done += len(chunk)
+                if self.done != self.size:
+                    raise RuntimeError("the copy was cut off")
+                conn.request("GET", "/media/" + quote(stem_r + "_settings.ini"), headers=headers)
+                r = conn.getresponse()
+                ini = r.read() if r.status == 200 else None
+            finally:
+                conn.close()
+            top = max([int(m.group(1)) for f in os.listdir(OUTPUT) if (m := re.match(r"^(\d+)-.*\.mp4$", f))] or [0])
+            stem = f"{top + 1}-" + re.sub(r"^\d+-", "", os.path.basename(stem_r))
+            os.replace(tmp, os.path.join(OUTPUT, stem + ".mp4"))
+            if ini is not None:
+                with open(os.path.join(OUTPUT, stem + "_settings.ini"), "wb") as fh:
+                    fh.write(ini)
+            got[key] = stem + ".mp4"
+            save_conf()
+        except Exception as e:
+            with self.lock:
+                self.error, self.failed = str(e), time.time()
+
+
+FETCH = Fetch()
+
+
 def renderer_state():
     r = CONF.get("remote")
     return dict(name=socket.gethostname(), serving=SHARE.httpd is not None, addresses=local_ips(), port=SHARE_PORT,
@@ -570,18 +679,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _forward(self, body=None):
         """Pass this request on to the renderer picked in the Renderer view and stream its answer back."""
-        r = CONF["remote"]
-        u = urlparse(r["url"])
-        headers = {k: self.headers[k] for k in ("Content-Type", "X-Filename", "Range") if self.headers.get(k)}
-        headers["X-Key"] = r["key"]
-        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=60)
+        conn, headers = remote_conn()
+        headers.update({k: self.headers[k] for k in ("Content-Type", "X-Filename", "Range") if self.headers.get(k)})
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
         except OSError as e:
             conn.close()
-            return self._send(502, {"error": f"The renderer {r['name']} isn't answering ({e}). Check that DeepDreamer is "
-                                             f"open there, or pick another renderer in the Renderer view."})
+            return self._send(502, {"error": unreachable(e)})
         try:
             self.send_response(resp.status)
             for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
@@ -596,6 +701,24 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _remote_job(self, path):
+        """The renderer's job (and state), with this computer's own videos and the copy of what it rendered (Fetch)."""
+        conn, headers = remote_conn()
+        try:
+            conn.request("GET", self.path, headers=headers)
+            r = conn.getresponse()
+            status, body = r.status, r.read()
+        except OSError as e:
+            return self._send(502, {"error": unreachable(e)})
+        finally:
+            conn.close()
+        if status != 200:
+            return self._send(status, body)
+        j = json.loads(body)
+        if path == "/api/state":
+            j.update(job=FETCH.patch(j["job"]), videos=list_videos())
+        return self._send(200, j if path == "/api/state" else FETCH.patch(j))
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden"})
@@ -606,8 +729,8 @@ class Handler(BaseHTTPRequestHandler):
             page = "index.html" if INSTALL.ready() or CONF.get("remote") else "setup.html"
             with open(os.path.join(os.path.dirname(__file__), page), encoding="utf-8") as fh:
                 return self._send(200, fh.read().replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
-        if path.startswith("/media/"):
-            return self._forward() if self._remote() else self._media(path[len("/media/"):])
+        if path.startswith("/media/"):   # finished videos are this computer's, also when another one renders (Fetch)
+            return self._forward() if self._remote() and not path.startswith("/media/output/") else self._media(path[len("/media/"):])
         if path in ("/warp.js", "/warp.css", "/feed.js", "/renderer.js"):   # the Motion and Feed tabs' stack editors and previews
             with open(os.path.join(os.path.dirname(__file__), path[1:]), encoding="utf-8") as fh:
                 return self._send(200, fh.read(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
@@ -640,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/renderer" and not self.lan:
             return self._send(200, renderer_state())
         if self._remote():
-            return self._forward()
+            return self._remote_job(path) if path in ("/api/state", "/api/job") else self._forward()
         if not INSTALL.ready():
             return self._send(503, {"error": "DeepDreamer is still being installed - reload the page.", "setup": True})
         if path == "/api/motion":
@@ -702,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_settings({s: {k: v for k, v in vals.items()} for s, vals in data.items() if s in ("render", "preview", "warp", "feed")})
                 return self._send(200, {"ok": True, "settings": read_settings()})
             if path == "/api/run":
-                JOB.start(data.get("kind"), data)
+                JOB.start(data.get("kind"), data, by=(self.headers.get("X-Editor") or "another computer")[:60] if self.lan else None)
                 return self._send(200, {"ok": True})
             if path == "/api/stop":
                 return self._send(200, {"ok": JOB.stop()})
@@ -821,7 +944,7 @@ def main():
         pass
     finally:
         SHARE.stop()
-        JOB.stop()
+        JOB.stop(now=True)
         if INSTALL.proc is not None:
             subprocess.run(["taskkill", "/PID", str(INSTALL.proc.pid), "/T", "/F"], capture_output=True)
 

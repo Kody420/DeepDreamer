@@ -8,7 +8,7 @@ Usage (DeepDreamer.bat and the editor do this for you):
 Rendering is chunked (segment_seconds). If it is interrupted, just run it again:
 finished segments are kept and it resumes where it stopped.
 """
-import os, re, sys, math, time, shutil, argparse, subprocess, configparser
+import os, re, sys, glob, math, time, shutil, argparse, subprocess, configparser
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -813,21 +813,28 @@ def open_writer(path, c):
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
-def number_video(final, settings_backup, out_dir, c):
-    """Rename the finished render to NN-dream_<height>p<fps>.mp4, NN being one more than the highest number used
-    in the output folder, and give its settings copy the same name."""
+def number_video(final, settings_backup, out_dir, c, suffix=""):
+    """Rename the render to NN-dream_<height>p<fps><suffix>.mp4, NN being one more than the highest number used
+    in the output folder, and give its settings copy the same name. Returns the new path without .mp4."""
     top = max([int(m.group(1)) for f in os.listdir(out_dir) if (m := re.match(r"^(\d+)-.*\.mp4$", f))] or [0])
-    stem = f"{top + 1}-dream_{c['height']}p{c['fps']}"
-    os.replace(final, os.path.join(out_dir, stem + ".mp4"))
-    print(f"Saved video as output/{stem}.mp4")
+    stem = os.path.join(out_dir, f"{top + 1}-dream_{c['height']}p{c['fps']}{suffix}")
+    os.replace(final, stem + ".mp4")
     if os.path.exists(settings_backup):
-        os.replace(settings_backup, os.path.join(out_dir, stem + "_settings.ini"))
-        print(f"Saved settings as output/{stem}_settings.ini")
+        os.replace(settings_backup, stem + "_settings.ini")
+    return stem
+
+
+def join_chunks(chunks, work, path):
+    lst = os.path.join(work, "list.txt")
+    with open(lst, "w") as fh:
+        fh.writelines(f"file '{os.path.basename(p)}'\n" for p in chunks)
+    subprocess.check_call([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", path])
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--out", default="output", help="folder for the video, inside the DeepDreamer folder")
     args = ap.parse_args()
     c = load_cfg(args.preview)
     with open(os.path.join(HERE, "settings.ini"), encoding="utf-8") as fh:
@@ -843,7 +850,6 @@ def main():
     c["width"], c["height"] = W, H
     N = int(round(c["seconds"] * FPS))
     SEG = max(1, int(round(c["segment_seconds"] * FPS)))
-    nseg = math.ceil(N / SEG)
     work = os.path.join(HERE, "work_preview" if args.preview else "work")
     os.makedirs(work, exist_ok=True)
     dreamer = Dreamer(c, dev)          # builds the network before seeding, as before
@@ -864,21 +870,36 @@ def main():
     if duty < 1 and dev.type == "cuda":
         print(f"GPU duty {duty:.0%}: pausing between frames so other GPU programs keep running smoothly")
 
-    for seg in range(nseg):
-        out_path = os.path.join(work, f"seg_{seg:03d}.mp4")
-        st_path = os.path.join(work, f"state_{seg:03d}.pt")
-        if os.path.exists(out_path) and os.path.exists(st_path):
-            continue
-        if seg == 0:
+    # Chunks are named by their frames, seg_<first>_<end>.mp4 with state_<end>.pt, since Stop can end one early.
+    # shortcut: chunks of renders stopped before this naming (seg_000.mp4) are not picked up; such a render starts over
+    stop_path = os.path.join(work, "stop")   # the editor's Stop: finish the frame, keep what is done
+    if os.path.exists(stop_path):
+        os.remove(stop_path)
+    state_path = lambda end: os.path.join(work, f"state_{end:06d}.pt")
+    chunks, done = [], 0
+    while done < N:
+        nxt = [p for p in sorted(glob.glob(os.path.join(work, f"seg_{done:06d}_*.mp4"))) if os.path.exists(state_path(int(p[-10:-4])))]
+        if not nxt:
+            break
+        chunks.append(nxt[-1]); done = int(nxt[-1][-10:-4])
+    if done:
+        print(f"Continuing after frame {done} of {N}")
+    stopped = False
+    while done < N and not stopped:
+        if done == 0:
             img = make_seed(H, W, dev, c["seed"], c["init_image"])
         else:
-            st = torch.load(os.path.join(work, f"state_{seg-1:03d}.pt"), map_location=dev, weights_only=False)
+            st = torch.load(state_path(done), map_location=dev, weights_only=False)
             if isinstance(st, dict):   # chunks saved before the feed stack hold only the picture
                 dreamer.load_state_dict(st["dreamer"]); st = st["img"]
             img = st.float()
-        wr = open_writer(out_path + ".tmp.mp4", c)
-        f_end = min(N, (seg + 1) * SEG)
-        for f in range(seg * SEG, f_end):
+        tmp = os.path.join(work, "seg.tmp.mp4")
+        wr = open_writer(tmp, c)
+        end = done
+        for f in range(done, min(N, done + SEG)):
+            if os.path.exists(stop_path):
+                stopped = True
+                break
             t_frame = time.time()
             try:
                 img = dreamer.step(img, f)
@@ -889,39 +910,59 @@ def main():
             o = display(img, c["saturation"], c["contrast"]) * fade
             frame = o[0].permute(1, 2, 0).mul(255).byte().cpu().numpy()
             wr.stdin.write(frame.tobytes())
+            end = f + 1
             if duty < 1 and dev.type == "cuda":      # the .cpu() above has synced, so this is the real GPU time
                 time.sleep((time.time() - t_frame) * (1 / duty - 1))
             if time.time() - last_live > 0.5:
                 last_live = time.time()
                 write_live(frame, live, f, N, FPS)
             if f % FPS == 0:
-                done = f + 1
                 el = time.time() - t0
-                print(f"\r  frame {done}/{N}  ({done/N*100:4.1f}%)  elapsed {el/60:5.1f} min", end="", flush=True)
+                print(f"\r  frame {f + 1}/{N}  ({(f + 1)/N*100:4.1f}%)  elapsed {el/60:5.1f} min", end="", flush=True)
         wr.stdin.close(); wr.wait()
-        torch.save(dict(img=img.half().cpu(), dreamer=dreamer.state_dict()), st_path)
-        os.replace(out_path + ".tmp.mp4", out_path)
-        print(f"\n  segment {seg+1}/{nseg} done")
+        if end == done:
+            os.remove(tmp)
+            continue
+        torch.save(dict(img=img.half().cpu(), dreamer=dreamer.state_dict()), state_path(end))
+        chunks.append(os.path.join(work, f"seg_{done:06d}_{end:06d}.mp4"))
+        os.replace(tmp, chunks[-1])
+        print(f"\n  frames {done + 1}-{end} of {N} done")
+        done = end
 
-    # join segments
-    lst = os.path.join(work, "list.txt")
-    with open(lst, "w") as fh:
-        for seg in range(nseg):
-            fh.write(f"file 'seg_{seg:03d}.mp4'\n")
-    out_dir = HERE if args.preview else os.path.join(HERE, "output")
+    out_dir = HERE if args.preview else os.path.join(HERE, args.out)
     os.makedirs(out_dir, exist_ok=True)
     final = os.path.join(out_dir, c["output"])
-    subprocess.check_call([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                           "-i", lst, "-c", "copy", final])
     settings_backup = os.path.splitext(final)[0] + "_settings.ini"
+    rel = lambda p: os.path.relpath(p, HERE).replace("\\", "/")
+    marker = os.path.join(work, "unfinished.txt")   # the video of this render's stopped part, replaced when it goes on
+    if os.path.exists(marker) and not args.preview:
+        with open(marker, encoding="utf-8") as fh:
+            old = fh.read().strip()
+        for p in (old + ".mp4", old + "_settings.ini"):
+            if os.path.exists(p):
+                os.remove(p)
+        os.remove(marker)
+    if stopped:
+        if args.preview or not chunks:
+            print("\nStopped.")
+            return
+        join_chunks(chunks, work, final)
+        with open(settings_backup, "w", encoding="utf-8") as fh:
+            fh.write(settings_text)
+        stem = number_video(final, settings_backup, out_dir, c, "-unfinished")
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(stem)
+        print(f"\nStopped. Saved the part rendered so far ({done / FPS:.0f} of {N / FPS:.0f} s) as {rel(stem)}.mp4")
+        return
+    join_chunks(chunks, work, final)
     with open(settings_backup, "w", encoding="utf-8") as fh:
         fh.write(settings_text)
     print("\nDONE ->", final)
     print("Settings used saved as", settings_backup)
     if not args.preview:
-        number_video(final, settings_backup, out_dir, c)
+        stem = number_video(final, settings_backup, out_dir, c)
+        print(f"Saved video as {rel(stem)}.mp4")
         shutil.rmtree(work, ignore_errors=True)   # finished: the next render starts fresh
-
 
 if __name__ == "__main__":
     main()
