@@ -169,6 +169,9 @@ details.log pre { font: 11px/1.4 var(--mono); background: #090b0e; border-radius
 .ag-stages .arrow { color: var(--muted); font-size: 16px; align-self: center }
 .ag-card details img { max-width: 100%; border-radius: 4px; display: block; margin-top: 6px }
 #btn-renderer.away { background: linear-gradient(90deg, var(--accent-soft) var(--pct), var(--panel-2) var(--pct)); border-color: var(--accent) }
+.rr-now { display: grid; gap: 6px; margin: 8px 0 18px }
+.rr-now .screen { position: relative; height: min(72vh, 56vw); background: #000; border-radius: 6px }
+.rr-now .screen img { width: 100%; height: 100%; object-fit: contain; display: block }
 .card .tag { font: 600 11px var(--mono); color: var(--warn); background: var(--warn-soft); border-radius: 4px; padding: 1px 5px }
 .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--line); padding: 6px 12px; border-radius: 8px; z-index: 20 }
 
@@ -264,6 +267,11 @@ details.log pre { font: 11px/1.4 var(--mono); background: #090b0e; border-radius
 
 <section class="gallery" id="view-renderer" aria-label="Renderer" hidden>
   <h2>Renderer</h2>
+  <section class="rr-now" id="rr-now" aria-label="Now rendering" hidden>
+    <div class="screen" id="rr-screen"><img id="rr-live" alt="The frame being dreamed right now"><span class="live-badge">LIVE</span></div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span id="rr-now-text"></span><span class="status" id="rr-now-time"></span>
+      <span class="spacer"></span><button class="btn small" type="button" id="rr-full">Full screen</button></div>
+  </section>
   <div id="renderer"></div>
 </section>
 
@@ -748,7 +756,7 @@ function readout() {
 }
 
 // ----------------------------------------------------------------------------- jobs, player, gallery
-let lastResult = null, polling = null, videos = [], rendererLabel = "Renderer";
+let lastResult = null, polling = null, videos = [], rendererLabel = "Renderer", rendererRemote = null;
 
 function setPlayer(src, label) {
   const p = $("#player"); p.src = src; p.play().catch(() => {}); $("#playing").textContent = label;
@@ -766,7 +774,7 @@ function setLive(kind) {   // while a job runs, show the frame dream.py is worki
       const m = await fetch(`/media/live/${kind}.json?t=${Date.now()}`).then(r => r.ok ? r.json() : null);
       if (!m || liveKind !== kind) return;
       const pre = new Image();
-      pre.onload = () => { if (liveKind === kind) { img.src = pre.src; img.hidden = false; badge.hidden = false; } };
+      pre.onload = () => { if (liveKind === kind) { img.src = $("#rr-live").src = pre.src; img.hidden = false; badge.hidden = false; } };
       pre.src = `/media/live/${kind}.jpg?t=${Date.now()}`;
       $("#playing").textContent = `Live: frame ${m.frame} of ${m.frames} (${m.time.toFixed(1)} s into the video)`;
     } catch (e) { }
@@ -799,7 +807,10 @@ function showJob(j) {
   // rendering for another computer: the Renderer button shows it, and leads to this monitor and its live frame
   const away = run && j.by && !j.copying, rb = $("#btn-renderer");
   rb.classList.toggle("away", !!away); rb.style.setProperty("--pct", pct + "%");
-  rb.textContent = away ? `Rendering for ${j.by} · ${Math.floor(pct)}%` : rendererLabel;
+  rb.textContent = !away ? rendererLabel : rendererRemote ? `Rendering on ${rendererRemote} · ${Math.floor(pct)}%` : `Rendering for ${j.by} · ${Math.floor(pct)}%`;
+  // the Renderer view shows the job big, for a computer that sits there rendering
+  $("#rr-now").hidden = !(run && !j.copying);
+  $("#rr-now-text").textContent = text; $("#rr-now-time").textContent = time;
   const log = $("#log"); const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   log.textContent = (j.log || []).join("\n"); if (atEnd) log.scrollTop = log.scrollHeight;
   if (!run && j.code === 0 && j.result && j.result !== lastResult && j.ended) {
@@ -987,9 +998,11 @@ $("#mode-menu").addEventListener("keydown", e => {
 document.addEventListener("click", e => { if (!e.target.closest(".mode")) modeMenu(false); });
 for (const t of CTL_TABS) $(`#tab-${t}`).onclick = () => selectTab(t);
 $("#btn-videos").onclick = () => selectTab($("#view-gallery").hidden ? "gallery" : ctlTab);
-$("#btn-renderer").onclick = () => selectTab($("#btn-renderer").classList.contains("away") ? "editor" : $("#view-renderer").hidden ? "renderer" : ctlTab);
+$("#btn-renderer").onclick = () => selectTab($("#btn-renderer").classList.contains("away") || $("#view-renderer").hidden ? "renderer" : ctlTab);
+$("#rr-full").onclick = () => $("#rr-screen").requestFullscreen?.();
+addEventListener("hashchange", () => selectTab(Object.keys(HASH).find(k => HASH[k] && HASH[k] === location.hash) || "editor"));
 RendererPanel.mount({ root: $("#renderer"), token: TOKEN, onState: s => {
-  rendererLabel = s?.remote ? `Renderer: ${s.remote.name}` : "Renderer";
+  rendererLabel = s?.remote ? `Renderer: ${s.remote.name}` : "Renderer"; rendererRemote = s?.remote?.name || null;
   if (!$("#btn-renderer").classList.contains("away")) $("#btn-renderer").textContent = rendererLabel;
 } });
 $("#hide-unfinished").checked = localStorage.getItem("dd-hide-unfinished") === "1";
