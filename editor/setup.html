@@ -42,8 +42,12 @@
     <pre id="errtext" style="max-height:140px"></pre>
     <p style="margin:12px 0 0"><button id="retry">Try again</button></p>
   </div>
+  <div class="card"><b>Render on another computer instead?</b>
+    <p style="margin:4px 0 0">If another computer on this network runs DeepDreamer with its server started (in its Renderer view), this computer can use it and needs no installation.</p>
+    <div id="renderer"></div></div>
   <details class="card" id="detail"><summary>Details (what is being installed)</summary><pre id="log"></pre></details>
 </main>
+<script src="/renderer.js"></script>
 <script>
 const TOKEN = "__TOKEN__";
 const t0 = Date.now();
@@ -79,6 +83,7 @@ $("retry").onclick = async () => {
   tick();
 };
 tick(); setInterval(tick, 1500);
+RendererPanel.mount({ root: $("renderer"), token: TOKEN, share: false });
 </script>
 </body>
 </html>

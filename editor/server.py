@@ -6,9 +6,11 @@ DeepDreamer settings editor - a small local web app (Python standard library onl
 Serves the editor on http://127.0.0.1:8765, reads/writes settings.ini (keeping its comments),
 runs the preview and the render (dream.py, which numbers finished videos) and plays the videos in output\\.
 While venv\\ is missing or incomplete it serves an install page instead and builds it (installer.py).
-Only reachable from this computer.
+The editor itself is only reachable from this computer. Its Renderer view can share this computer's renderer
+with the network (the same API on port 8780, behind a key) and can send everything to another computer's
+renderer instead: then this server forwards the API and media to it, and needs no installation of its own.
 """
-import os, re, sys, json, time, glob, shutil, secrets, threading, subprocess, configparser, webbrowser
+import os, re, sys, json, time, glob, shutil, socket, secrets, threading, subprocess, configparser, webbrowser, http.client
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, unquote, parse_qs
 
@@ -27,9 +29,32 @@ IMAGE_EXT = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", "
              ".webp": "image/webp", ".tif": "image/tiff", ".tiff": "image/tiff", ".gif": "image/gif"}
 PY = os.path.join(ROOT, "venv", "Scripts", "python.exe")
 PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else int(os.environ.get("DREAM_EDITOR_PORT", "8765"))
-VERSION = 7                   # bump with every change to the API; index.html checks it
+VERSION = 8                   # bump with every change to the API; index.html and remote editors check it
 INSTALL = Installer(ROOT)
 TOKEN = secrets.token_hex(16)   # every API call must carry it, so other web pages can't drive the editor
+SHARE_PORT = 8780              # this computer's renderer on the network (Renderer view: Start server); not 8766: Keysight IO Libraries holds it
+DISCOVERY_PORT = 8780           # UDP: editors on the network ask "who renders here?"
+CONF_PATH = os.path.join(ROOT, "renderer.json")   # this computer's renderer key, whether it serves, the renderer it uses
+
+
+def load_conf():
+    try:
+        with open(CONF_PATH, encoding="utf-8") as fh:
+            c = json.load(fh)
+    except (OSError, ValueError):
+        c = {}
+    if not isinstance(c.get("key"), str) or len(c["key"]) < 14:
+        c["key"] = "-".join(secrets.token_hex(2) for _ in range(3))   # 48 bits, easy to type on the other computer
+    return c
+
+
+def save_conf():
+    with open(CONF_PATH + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(CONF, fh, indent=1)
+    os.replace(CONF_PATH + ".tmp", CONF_PATH)
+
+
+CONF = load_conf()
 
 
 # ----------------------------------------------------------------------------- settings.ini
@@ -347,9 +372,170 @@ def media_path(rel):
     return None
 
 
+# ----------------------------------------------------------------------------- renderers on the network
+def local_ips():
+    try:
+        return sorted(set(socket.gethostbyname_ex(socket.gethostname())[2]) - {"127.0.0.1"})
+    except OSError:
+        return []
+
+
+def about():
+    """What this computer's renderer tells editors that find it or connect to it."""
+    return dict(name=socket.gethostname(), port=SHARE_PORT, version=VERSION, status=INSTALL.status,
+                gpu=INSTALL.info.get("gpu"), busy=JOB.state()["running"])
+
+
+class Share:
+    """This computer's renderer on the network: the editor's API on SHARE_PORT for every address, behind CONF["key"]
+    (LanHandler), plus an answer to editors that look for renderers (find_renderers)."""
+    def __init__(self):
+        self.httpd = self.udp = None
+
+    def start(self):
+        if self.httpd:
+            return
+        try:
+            self.httpd = ThreadingHTTPServer(("0.0.0.0", SHARE_PORT), LanHandler)
+        except OSError as e:
+            raise RuntimeError(f"Port {SHARE_PORT} is busy, so the server can't start ({e}).")
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        try:
+            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.udp.bind(("", DISCOVERY_PORT))
+            threading.Thread(target=self._answer, args=(self.udp,), daemon=True).start()
+        except OSError:   # another DeepDreamer on this computer answers already; connecting by address still works
+            self.udp = None
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+        if self.udp:
+            self.udp.close()
+            self.udp = None
+
+    @staticmethod
+    def _answer(sock):
+        while True:
+            try:
+                data, addr = sock.recvfrom(64)
+            except ConnectionResetError:   # Windows reports an earlier unreachable reply here; keep listening
+                continue
+            except OSError:                # closed by stop()
+                return
+            if data == b"DEEPDREAMER?":
+                try:
+                    sock.sendto(json.dumps(about()).encode(), addr)
+                except OSError:
+                    pass
+
+
+SHARE = Share()
+FOUND = []   # the last search for renderers
+
+
+def find_renderers(wait=1.5):
+    """Broadcast the question and collect the answers of renderers on this network (not this computer's own)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.2)
+    own = set(local_ips()) | {"127.0.0.1"}
+    # 255.255.255.255 only leaves through one network card on Windows; the /24 guesses reach the others
+    for target in {"255.255.255.255"} | {ip.rsplit(".", 1)[0] + ".255" for ip in own - {"127.0.0.1"}}:
+        try:
+            s.sendto(b"DEEPDREAMER?", (target, DISCOVERY_PORT))
+        except OSError:
+            pass
+    found, end = {}, time.time() + wait
+    while time.time() < end:
+        try:
+            data, (ip, _) = s.recvfrom(4096)
+        except (socket.timeout, ConnectionResetError):
+            continue
+        except OSError:
+            break
+        try:
+            a = json.loads(data)
+            url = f"http://{ip}:{int(a['port'])}"
+            if ip not in own:
+                found[url] = dict(url=url, name=str(a.get("name", ip))[:80], gpu=bool(a.get("gpu")), busy=bool(a.get("busy")),
+                                  ready=a.get("status") == "ready", same=a.get("version") == VERSION)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass   # not a DeepDreamer answer
+    s.close()
+    return sorted(found.values(), key=lambda f: f["name"].lower())
+
+
+def renderer_url(address):
+    """'192.168.1.20', '192.168.1.20:8780' or 'http://pc:8780/' -> 'http://192.168.1.20:8780'."""
+    u = urlparse("http://" + address.strip().removeprefix("http://").rstrip("/"))
+    if not u.hostname:
+        raise ValueError("Enter the renderer's address, like 192.168.1.20:8780.")
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"http://{host}:{u.port or 8780}"
+
+
+def probe(url, key):
+    """Check that a DeepDreamer renderer of this version answers at url and takes the key; returns its about()."""
+    u = urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+    try:
+        conn.request("GET", "/api/about", headers={"X-Key": key})
+        r = conn.getresponse()
+        body = r.read()
+    except OSError as e:
+        raise RuntimeError(f"Nothing answers at {u.netloc} ({e}). Is DeepDreamer open there, with its server started?")
+    finally:
+        conn.close()
+    if r.status == 403:
+        raise RuntimeError("Wrong key. The key is shown in the Renderer view on that computer.")
+    try:
+        a = json.loads(body) if r.status == 200 else None
+    except ValueError:
+        a = None
+    if not isinstance(a, dict):
+        raise RuntimeError(f"{u.netloc} is not a DeepDreamer renderer.")
+    if a.get("version") != VERSION:
+        raise RuntimeError(f"{a.get('name', u.netloc)} runs a different version of DeepDreamer. Update both computers to the same version.")
+    return a
+
+
+def renderer_state():
+    r = CONF.get("remote")
+    return dict(name=socket.gethostname(), serving=SHARE.httpd is not None, addresses=local_ips(), port=SHARE_PORT,
+                key=CONF["key"], installed=INSTALL.ready(), remote=r and dict(url=r["url"], name=r["name"]), found=FOUND)
+
+
+def renderer_post(path, data):
+    if path == "/api/renderer/serve":
+        if data.get("on"):
+            INSTALL.start()
+            SHARE.start()
+        else:
+            SHARE.stop()
+        CONF["serve"] = bool(data.get("on"))
+    elif path == "/api/renderer/find":
+        FOUND[:] = find_renderers()
+    elif path == "/api/renderer/use":   # no address: render on this computer again
+        if data.get("address"):
+            url, key = renderer_url(str(data["address"])), str(data.get("key", "")).strip()
+            CONF["remote"] = dict(url=url, key=key, name=str(probe(url, key).get("name", url))[:80])
+        else:
+            CONF.pop("remote", None)
+            INSTALL.start()
+    else:
+        raise ValueError("not found")
+    save_conf()
+    return renderer_state()
+
+
 # ----------------------------------------------------------------------------- http
 class Handler(BaseHTTPRequestHandler):
     server_version = "DeepDreamerEditor"
+    lan = False      # LanHandler: this computer's renderer, as other computers' editors reach it
+    DENIED = "The editor was restarted after this page was opened. Reload the page."
 
     def log_message(self, *a):
         pass
@@ -376,25 +562,61 @@ class Handler(BaseHTTPRequestHandler):
     def _api_ok(self):
         return self._host_ok() and self.headers.get("X-Token") == TOKEN
 
+    def _token_ok(self, q):   # for <img>/<video> URLs, which can't send headers
+        return q.get("token", [""])[0] == TOKEN
+
+    def _remote(self):
+        return not self.lan and CONF.get("remote")
+
+    def _forward(self, body=None):
+        """Pass this request on to the renderer picked in the Renderer view and stream its answer back."""
+        r = CONF["remote"]
+        u = urlparse(r["url"])
+        headers = {k: self.headers[k] for k in ("Content-Type", "X-Filename", "Range") if self.headers.get(k)}
+        headers["X-Key"] = r["key"]
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=60)
+        try:
+            conn.request(self.command, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except OSError as e:
+            conn.close()
+            return self._send(502, {"error": f"The renderer {r['name']} isn't answering ({e}). Check that DeepDreamer is "
+                                             f"open there, or pick another renderer in the Renderer view."})
+        try:
+            self.send_response(resp.status)
+            for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                if resp.getheader(k):
+                    self.send_header(k, resp.getheader(k))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while self.command != "HEAD" and (chunk := resp.read(1 << 20)):
+                self.wfile.write(chunk)
+        except OSError:
+            pass   # the browser cancels range requests while seeking, or the renderer went away mid-answer
+        finally:
+            conn.close()
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden"})
         path = urlparse(self.path).path
         if path == "/api/setup":
             return self._send(200, INSTALL.state())
-        if path in ("/", "/index.html"):
-            page = "index.html" if INSTALL.ready() else "setup.html"
+        if path in ("/", "/index.html"):   # a computer that renders elsewhere needs no installation of its own
+            page = "index.html" if INSTALL.ready() or CONF.get("remote") else "setup.html"
             with open(os.path.join(os.path.dirname(__file__), page), encoding="utf-8") as fh:
                 return self._send(200, fh.read().replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
         if path.startswith("/media/"):
-            return self._media(path[len("/media/"):])
-        if path in ("/warp.js", "/warp.css", "/feed.js"):   # the Motion and Feed tabs' stack editors and previews
+            return self._forward() if self._remote() else self._media(path[len("/media/"):])
+        if path in ("/warp.js", "/warp.css", "/feed.js", "/renderer.js"):   # the Motion and Feed tabs' stack editors and previews
             with open(os.path.join(os.path.dirname(__file__), path[1:]), encoding="utf-8") as fh:
                 return self._send(200, fh.read(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
         if path == "/api/image":   # thumbnail of the start image; <img> can't send headers, so the token is in the query
             q = parse_qs(urlparse(self.path).query)
-            if q.get("token", [""])[0] != TOKEN:
+            if not self._token_ok(q):
                 return self._send(403, {"error": "forbidden"})
+            if self._remote():
+                return self._forward()
             p = q.get("path", [""])[0].strip().strip('"')
             if not os.path.isabs(p):
                 p = os.path.join(ROOT, p)
@@ -405,14 +627,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, fh.read(), IMAGE_EXT[ext])
         if path == "/api/clip":   # a picked clip, for the Motion tab's preview picture (token in the query, like /api/image)
             q = parse_qs(urlparse(self.path).query)
-            if q.get("token", [""])[0] != TOKEN:
+            if not self._token_ok(q):
                 return self._send(403, {"error": "forbidden"})
+            if self._remote():
+                return self._forward()
             p = resolve(q.get("path", [""])[0])
             if os.path.splitext(p)[1].lower() not in VIDEO_EXT or not os.path.isfile(p):
                 return self._send(404, {"error": "not found"})
             return self._media("", p)
         if not self._api_ok():
             return self._send(403, {"error": "missing token - reload the page"})
+        if path == "/api/renderer" and not self.lan:
+            return self._send(200, renderer_state())
+        if self._remote():
+            return self._forward()
         if not INSTALL.ready():
             return self._send(503, {"error": "DeepDreamer is still being installed - reload the page.", "setup": True})
         if path == "/api/motion":
@@ -452,11 +680,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(413, {"error": "That clip is larger than 2 GB." if path == "/api/upload_clip" else "That file is too large."})
         raw = self.rfile.read(n) if n else b""
         if not self._api_ok():
-            return self._send(403, {"error": "The editor was restarted after this page was opened. Reload the page."})
+            return self._send(403, {"error": self.DENIED})
         try:
             if path == "/api/setup/retry":
                 INSTALL.start()
                 return self._send(200, {"ok": True})
+            if path.startswith("/api/renderer/") and not self.lan:
+                return self._send(200, renderer_post(path, json.loads(raw or b"{}")))
+            if self._remote():
+                return self._forward(raw)
             if not INSTALL.ready():
                 return self._send(503, {"error": "DeepDreamer is still being installed - reload the page.", "setup": True})
             if path == "/api/upload_clip":
@@ -534,6 +766,33 @@ class Handler(BaseHTTPRequestHandler):
             pass   # the browser cancels range requests all the time while seeking
 
 
+class LanHandler(Handler):
+    """This computer's renderer for editors on other computers (Renderer view: Start server). Every request carries
+    the key from renderer.json in X-Key, in place of the page token and the Host check."""
+    lan = True
+    DENIED = "This renderer refused the key. Connect to it again in the Renderer view."
+
+    def _key_ok(self):
+        return secrets.compare_digest((self.headers.get("X-Key") or "").encode(), CONF["key"].encode())
+
+    _host_ok = _api_ok = _key_ok
+
+    def _token_ok(self, q):
+        return self._key_ok()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self._key_ok():
+            return self._send(403, {"error": self.DENIED})
+        if path == "/api/about":
+            return self._send(200, about())
+        if path in ("/", "/index.html"):
+            return self._send(404, {"error": "This is a DeepDreamer renderer: use it from the Renderer view of an editor."})
+        return super().do_GET()
+
+    do_HEAD = do_GET
+
+
 def main():
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
@@ -543,7 +802,17 @@ def main():
         return
     url = f"http://127.0.0.1:{PORT}"
     print(f"DeepDreamer editor running at {url}  (close this window to stop it)")
-    INSTALL.start()        # checks venv and builds it if needed; the page shows the progress
+    save_conf()            # keeps a new key, so other computers stay connected after a restart
+    if CONF.get("serve") or not CONF.get("remote"):
+        INSTALL.start()    # checks venv and builds it if needed; the page shows the progress
+    if CONF.get("serve"):
+        try:
+            SHARE.start()
+            print(f"Renderer shared on the network at port {SHARE_PORT} (Renderer view)")
+        except RuntimeError as e:
+            print(e)
+    if CONF.get("remote"):
+        print(f"Rendering on {CONF['remote']['name']} ({CONF['remote']['url']})")
     if "--no-browser" not in sys.argv:
         webbrowser.open(url)
     try:
@@ -551,6 +820,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        SHARE.stop()
         JOB.stop()
         if INSTALL.proc is not None:
             subprocess.run(["taskkill", "/PID", str(INSTALL.proc.pid), "/T", "/F"], capture_output=True)

@@ -58,6 +58,23 @@ same card: `vram_limit_gb` caps the video memory it may take (`auto` = 80% of wh
 `duty` is the share of the time the GPU works, the rest being pauses between frames. If a render runs out of
 memory, lower the width and height (for example 960x540) or remove `1.0` from `scales`.
 
+### Rendering on another computer
+
+The editor can run on one computer and render on another one in the same network, say a laptop and a PC with
+the GPU. Everything works as it does locally; the previews, renders, settings, start images, clips and videos
+are those of the computer that renders.
+
+1. On the GPU computer, start DeepDreamer, open **Renderer** (next to **Videos**) and press **Start server**.
+   Windows may ask whether Python may use the network: allow it for private networks. The view shows this
+   computer's address and its key. The server starts again by itself the next time, until you stop it.
+2. On the other computer, start DeepDreamer, open **Renderer** and press **Find renderers** (or type the
+   address), then enter the key and press **Connect**. A computer that only renders elsewhere needs no
+   installation: its setup page has the same box.
+3. **Use** next to *This computer* goes back to rendering locally.
+
+The key is in `renderer.json` (not tracked by git); delete the file to make a new one. The connection is
+plain HTTP, so use it only on networks you trust.
+
 ## What's in the repository
 
 | Path | What it is |
@@ -73,10 +90,12 @@ memory, lower the width and height (for example 960x540) or remove `1.0` from `s
 | `attngan/setup_files.py` | Downloads the AttnGAN files and converts them to safe formats |
 | `DeepDreamer.bat` | The only launcher: finds or installs Python, starts the editor |
 | `editor/installer.py`, `editor/setup.html` | The first-run installation, and the page that shows its progress |
+| `editor/renderer.js` | The Renderer view: render on another computer, or share this one |
 
 Created when you use it, and not tracked by git: `venv/`, `python/` (only if it had to be installed), `output/` (your videos), `work/` and `work_preview/`
 (render chunks), `preview.mp4`, `init_images/` (start images picked in the editor), `clips/` and `video_motion/`
-(clips for the Video motion module and their extracted motion) and the AttnGAN weights.
+(clips for the Video motion module and their extracted motion), `renderer.json` (the Renderer view's key and
+choices) and the AttnGAN weights.
 
 ## Tuning in brief
 

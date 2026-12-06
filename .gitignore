@@ -13,6 +13,9 @@ preview_settings.ini
 *.tmp.mp4
 *.tmp
 
+# ---- The Renderer view's key and choices (editor/server.py)
+renderer.json
+
 # ---- Your own start images (copied in by the editor)
 init_images/
 
