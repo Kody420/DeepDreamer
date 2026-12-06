@@ -358,7 +358,7 @@ class Feed:
                     st=[{k: cpu(v) for k, v in s.items() if k != "src"} for s in self.st])
 
     def load_state_dict(self, d):
-        self.gen.set_state(d["gen"]); self.cgen.set_state(d["cgen"])
+        self.gen.set_state(d["gen"].cpu()); self.cgen.set_state(d["cgen"].cpu())   # torch.load put them on the GPU; set_state takes CPU
         if len(d["st"]) == len(self.st):
             self.st = [{k: v.float().to(self.dev) if torch.is_tensor(v) and v.is_floating_point() and v.dim() > 1 else v
                         for k, v in s.items()} for s in d["st"]]

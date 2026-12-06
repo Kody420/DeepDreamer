@@ -232,7 +232,7 @@ class Variety:
         return dict(gen=self.gen.get_state(), z=[z.cpu() for z in self.z], ema=[e.cpu() for e in self.ema], lz=self.lz)
 
     def load_state_dict(self, d):
-        self.gen.set_state(d["gen"]); self.lz = d["lz"]
+        self.gen.set_state(d["gen"].cpu()); self.lz = d["lz"]   # torch.load put it on the GPU; set_state takes CPU
         if self.channels and len(d["z"]) == len(self.z):
             dev = self.z[0].device
             self.z = [z.to(dev) for z in d["z"]]; self.ema = [e.to(dev) for e in d["ema"]]
